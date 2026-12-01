@@ -97,7 +97,17 @@ TUNNEL_RECOVERY_COOLDOWN_SECONDS = float(
     os.environ.get("NILAN_TUNNEL_RECOVERY_COOLDOWN_SECONDS", "180"))
 # Panel language to set at connect so frodef's English SHOW-DATA menu regexes
 # match (temperatures). Empty string disables. Default ENGLISH.
-SET_LANGUAGE = os.environ.get("NILAN_SET_LANGUAGE", "ENGLISH").strip()
+# Empty = leave the panel language alone. frodef's setLanguage walks the menu
+# blind (DOWN x8, ENTER, then up to 20 UP/DOWN presses in whatever field that
+# is) and the scanner already reads German labels, so it is opt-in only.
+SET_LANGUAGE = os.environ.get("NILAN_SET_LANGUAGE", "").strip()
+# A menu scan that misses required fields is repeated this many times in total
+# before the poll counts as failed.
+SCAN_ATTEMPTS = max(1, int(os.environ.get("NILAN_SCAN_ATTEMPTS", "2")))
+SCAN_ERROR_PREFIX = "physical poll missing required fields"
+# Incomplete scans whose frames all passed CRC do not trigger a tunnel
+# reconnect, but only for this long; a longer stretch reconnects anyway.
+SCAN_ONLY_RECOVERY_SECONDS = float(os.environ.get("NILAN_SCAN_ONLY_RECOVERY_SECONDS", "300"))
 
 APP_VERSION = "1.2"  # 1.2 adds activity log
 DASHBOARD_HTML = (Path(__file__).resolve().parent / "dashboard.html")
@@ -288,6 +298,8 @@ class NilanDevice:
         # fallback is in use, else (celsius, source, received_monotonic).
         self._clock = time.monotonic
         self._room_live: Optional[tuple[float, str, float]] = None
+        self._last_scan_crc_fails = 0
+        self._state_verified = True
 
     def set_state_callback(self, cb) -> None:
         self._on_state_change = cb
@@ -425,32 +437,64 @@ class NilanDevice:
             # scanData seeds its result with self.data.copy(); clear the previous
             # snapshot first so omitted/unreadable menu values cannot masquerade
             # as fresh sensor data indefinitely.
-            if not MOCKUP:
-                self._cts.data = {}
-                self._cts.metaData = {}
-            try:
-                self._cts.updateData(True)
-            except TypeError:
-                # signature is updateData(updateDisplayData) in some revisions
-                self._cts.updateData(updateDisplayData=True)
-            # mockup populates self.data asynchronously; give it a moment
-            if MOCKUP and not getattr(self._cts, "data", None):
-                time.sleep(2.2)
-            data = dict(getattr(self._cts, "data", {}) or {})
-            missing = self._missing_required_fields(data)
-            if not MOCKUP and missing:
-                raise RuntimeError("physical poll missing required fields: " + ", ".join(missing))
+            crc_before = getattr(self._cts, "crc_fails", 0) or 0
+            for attempt in range(1, SCAN_ATTEMPTS + 1):
+                if not MOCKUP:
+                    self._cts.data = {}
+                    self._cts.metaData = {}
+                try:
+                    self._cts.updateData(True)
+                except TypeError:
+                    # signature is updateData(updateDisplayData) in some revisions
+                    self._cts.updateData(updateDisplayData=True)
+                # mockup populates self.data asynchronously; give it a moment
+                if MOCKUP and not getattr(self._cts, "data", None):
+                    time.sleep(2.2)
+                data = dict(getattr(self._cts, "data", {}) or {})
+                self._last_scan_crc_fails = (getattr(self._cts, "crc_fails", 0) or 0) - crc_before
+                missing = self._missing_required_fields(data)
+                if MOCKUP or not missing:
+                    if attempt > 1:
+                        log.info("menu scan complete on attempt %d/%d", attempt, SCAN_ATTEMPTS)
+                    break
+                log.info("menu scan attempt %d/%d missed %s; display now %r",
+                         attempt, SCAN_ATTEMPTS, ", ".join(missing), self._safe_display())
+            else:
+                raise RuntimeError(SCAN_ERROR_PREFIX + ": " + ", ".join(missing))
             self._snapshot = data
             self._last_update_ts = time.time()
             self._last_update_monotonic = time.monotonic()
             self._connected = True
             self._connect_failures = 0
+            self._state_verified = True
         if self._on_state_change:
             try:
                 self._on_state_change(self.status())
             except Exception as e:  # noqa: BLE001
                 log.warning("state callback failed: %s", e)
         return data
+
+    def _safe_display(self) -> Optional[str]:
+        try:
+            return self._cts.display() if self._cts else None
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _refresh_after_write(self) -> None:
+        """Re-read state after a successful write without failing the write.
+
+        The command already reached the unit; a menu scan that misses a field
+        right afterwards must not turn the request into a 502.
+        """
+        try:
+            self.refresh()
+        except Exception as e:  # noqa: BLE001
+            # The command was acknowledged, but the state we hold predates it:
+            # mark it unverified and not ready until the next complete poll.
+            self._last_error = str(e)
+            self._connected = False
+            self._state_verified = False
+            log.warning("refresh after write failed (write itself succeeded): %s", e)
 
     def readiness(self) -> dict[str, Any]:
         """Describe whether consumers may trust the latest physical snapshot."""
@@ -469,6 +513,8 @@ class NilanDevice:
             "max_age_seconds": HEALTH_STALE_SECONDS,
             "missing_fields": missing,
             "last_error": self._last_error,
+            # CRC failures in the latest scan: the link itself is suspect.
+            "scan_crc_fails": self._last_scan_crc_fails,
         }
 
     @staticmethod
@@ -532,7 +578,7 @@ class NilanDevice:
                 except Exception:  # noqa: BLE001
                     pass
                 self._retry("setFlow", level)
-        self.refresh()
+        self._refresh_after_write()
 
     def set_mode(self, mode: str) -> None:
         with self._lock:
@@ -544,12 +590,12 @@ class NilanDevice:
                 except Exception:  # noqa: BLE001
                     pass
                 self._retry("setMode", MODE_TO_FRODEF[mode])
-        self.refresh()
+        self._refresh_after_write()
 
     def set_temp(self, setpoint: int) -> None:
         with self._lock:
             self._retry("setThermostat", setpoint)
-        self.refresh()
+        self._refresh_after_write()
 
     # -- live room temperature --
     @staticmethod
@@ -648,6 +694,9 @@ class NilanDevice:
             "setpoint": d.get("thermostat"),
             "status": d.get("status"),
             "display": d.get("display"),
+            # Panel LED as decoded by frodef (off/on/blink/unknown). Exposed
+            # unmapped until it is verified which LED state means "running".
+            "led": d.get("led"),
             "sensors": {k: v for k, v in d.items() if isinstance(k, str) and k.startswith("T")},
             # full decoded snapshot so the dashboard can show *every* value the
             # frodef driver scraped (humidity/filter/hours/etc. appear here once
@@ -659,6 +708,9 @@ class NilanDevice:
             "last_update_ts": self._last_update_ts,
             "sample_age_seconds": freshness["age_seconds"],
             "telemetry_ready": freshness["ready"],
+            # False after a write whose read-back failed: the values shown
+            # predate the command until the next complete poll.
+            "state_verified": self._state_verified,
             "last_error": self._last_error,
         }
 
@@ -834,7 +886,19 @@ class LivenessWatchdog:
                 self._last_tunnel_recovery_request is None
                 or now - self._last_tunnel_recovery_request >= TUNNEL_RECOVERY_COOLDOWN_SECONDS
             )
-            if degraded_for >= TUNNEL_RECOVERY_THRESHOLD_SECONDS and cooldown_elapsed:
+            scan_only = (
+                str(state.get("last_error") or "").startswith(SCAN_ERROR_PREFIX)
+                and not state.get("scan_crc_fails")
+                and degraded_for < SCAN_ONLY_RECOVERY_SECONDS
+            )
+            if degraded_for >= TUNNEL_RECOVERY_THRESHOLD_SECONDS and cooldown_elapsed and scan_only:
+                # The unit answers; only the menu content was incomplete. A new
+                # tunnel cannot fix that and every reconnect re-runs the
+                # connect sequence on the unit. Keep polling instead.
+                self._last_tunnel_recovery_request = now
+                log.warning("Watchdog: telemetry degraded for %.0fs by incomplete menu scans; "
+                            "transport is answering, no tunnel reconnect", degraded_for)
+            elif degraded_for >= TUNNEL_RECOVERY_THRESHOLD_SECONDS and cooldown_elapsed:
                 try:
                     fd = os.open(TUNNEL_RECOVERY_FILE, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                 except FileExistsError:

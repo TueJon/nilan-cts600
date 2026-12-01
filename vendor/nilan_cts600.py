@@ -263,6 +263,11 @@ class CTS600:
         self.data = {}
         self.metaData = {}
         self._t15_adtemp = None
+        # Extra state reads after a key press until the display is stable.
+        # Press frames per key press (upstream frodef: 2). See key().
+        self.press_frames = max(1, int(os.environ.get('NILAN_KEY_PRESS_FRAMES', '1')))
+        self.settle_polls = int(os.environ.get('NILAN_KEY_SETTLE_POLLS', '3'))
+        self.settle_delay = float(os.environ.get('NILAN_KEY_SETTLE_DELAY', '0.05'))
 
     def log (self, fmt, *args):
         if self._logger:
@@ -365,11 +370,41 @@ class CTS600:
 
         """
         keycode = int (key) if key else 0
+        before = self.display() if keycode != 0 else None
         self.wi_ro_regs (0x100, keycode)
         if keycode != 0:
-            self.wi_ro_regs (0x100, keycode)
+            # Upstream frodef repeats the press frame once before releasing.
+            # Over the WLAN bridge every frame waits for a network round trip,
+            # so the key stays "held" for two round trips; at 250-300 ms RTT
+            # that passes the panel's auto-repeat delay and one press moves
+            # two menu steps (seen in captures on 2026-12-01). Release right
+            # after the first frame unless configured otherwise.
+            for _ in range (self.press_frames - 1):
+                self.wi_ro_regs (0x100, keycode)
             self.wi_ro_regs (0x100, 0)
+            self._settle_display (before)
         return self.display()
+
+    def _settle_display (self, before):
+        """Poll until the display is stable after a key press.
+
+        The CTS600 updates its two display rows asynchronously: the
+        responses to a key press can still carry the old text, or a new
+        first row with the old second row. Reading that as the result
+        makes menu scans stop early ("display did not change") or record
+        a value under the wrong label. Re-request state (key NONE) until
+        the display changed and two consecutive reads agree, or until
+        SETTLE_POLLS extra reads found no change (a real menu end).
+        """
+        after = self.display()
+        for _ in range (self.settle_polls):
+            if self.settle_delay:
+                time.sleep (self.settle_delay)
+            self.wi_ro_regs (0x100, 0)
+            now = self.display()
+            if now == after and after != before:
+                return
+            after = now
 
     def key_esc (self):
         return self.key (Key.ESC)

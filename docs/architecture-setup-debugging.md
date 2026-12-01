@@ -227,8 +227,11 @@ sudo systemctl daemon-reload
 
 ## API Surface
 
-`nilan-api` serves REST on internal port `8642`; HomeBoard consumes that internal
-endpoint. Nothing publishes the API on a host interface in the normal profile.
+`nilan-api` serves REST on port `8642`, published on host loopback only
+(`127.0.0.1:8642`). HomeBoard uses that address (`HOMEBOARD_NILAN_BASE_URL`):
+the container IP changes whenever the container is recreated, and a gateway
+that resolved it once at start loses the API until it is restarted. Nothing
+publishes the API on a LAN interface.
 
 | Method | Path | Purpose |
 |---|---|---|

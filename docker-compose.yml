@@ -35,6 +35,10 @@ services:
     devices: []
     depends_on: [mosquitto]
     networks: [nilan]
+    ports:
+      # Loopback only, for the HomeBoard gateway on the same host. A fixed
+      # address survives container recreation; the container IP does not.
+      - "127.0.0.1:8642:8642"
     healthcheck:
       # Readiness requires a complete recent physical poll in real mode. /healthz
       # remains process liveness and can stay green through a bridge outage.
