@@ -8,7 +8,7 @@ by socat from the ESP TCP stream).
 
 Implements the API/MQTT contract for the CTS600:
 
-  GET  /api/status -> { t_room, t_supply, t_exhaust, fan_level, mode, ... }
+  GET  /api/status -> { t_room, t_supply, t_outdoor, t_condenser, t_evaporator, fan_level, mode, ... }
   POST /api/fan    <- { "level": 0-4 }          (0 = off)
   POST /api/mode   <- { "mode": "auto|heat|cool|off" }
   POST /api/temp   <- { "setpoint": 5-30 }
@@ -121,12 +121,19 @@ MQTT_USER = os.environ.get("MQTT_USER", "").strip()
 MQTT_PASS = os.environ.get("MQTT_PASS", "").strip()
 MQTT_BASE = os.environ.get("MQTT_BASE_TOPIC", "nilan").strip().rstrip("/")
 
-# Sensor->contract mapping. PROVISIONAL: exact supply/exhaust sensor ids are
-# confirmed against the real unit's nameplate. Override
-# via env without code changes once the live register dump is available.
-T_ROOM_KEY = os.environ.get("NILAN_T_ROOM_KEY", "T15")
-T_SUPPLY_KEY = os.environ.get("NILAN_T_SUPPLY_KEY", "T1")
-T_EXHAUST_KEY = os.environ.get("NILAN_T_EXHAUST_KEY", "T5")
+# Defaults confirmed on the CTS600 SHOW DATA menu. Other installations can
+# override the sensor keys to match their panel.
+TEMPERATURE_SENSORS = {
+    "t_room": os.environ.get("NILAN_T_ROOM_KEY", "T15"),
+    "t_supply": os.environ.get("NILAN_T_SUPPLY_KEY", "T2"),
+    "t_outdoor": os.environ.get("NILAN_T_OUTDOOR_KEY", "T1"),
+    "t_condenser": os.environ.get("NILAN_T_CONDENSER_KEY", "T5"),
+    "t_evaporator": os.environ.get("NILAN_T_EVAPORATOR_KEY", "T6"),
+}
+
+
+def is_temperature(value: Any) -> bool:
+    return type(value) in (int, float) and math.isfinite(value)
 
 MODE_TO_FRODEF = {"auto": "AUTO", "heat": "HEAT", "cool": "COOL"}
 
@@ -519,12 +526,9 @@ class NilanDevice:
 
     @staticmethod
     def _missing_required_fields(data: dict[str, Any]) -> list[str]:
-        missing = []
-        for key in (T_ROOM_KEY, T_SUPPLY_KEY, T_EXHAUST_KEY):
-            value = data.get(key)
-            if (isinstance(value, bool) or not isinstance(value, (int, float))
-                    or not math.isfinite(value)):
-                missing.append(key)
+        # Only the room reading and operating status are required for readiness.
+        room_key = TEMPERATURE_SENSORS["t_room"]
+        missing = [] if is_temperature(data.get(room_key)) else [room_key]
         status = data.get("status")
         if not isinstance(status, str) or not status.strip():
             missing.append("status")
@@ -612,7 +616,7 @@ class NilanDevice:
     def _mock_t15(self, celsius: float) -> None:
         # the mockup scrapes a static T15; reflect what was injected instead
         if MOCKUP:
-            self._snapshot = {**self._snapshot, T_ROOM_KEY: celsius}
+            self._snapshot = {**self._snapshot, TEMPERATURE_SENSORS["t_room"]: celsius}
 
     def set_room(self, celsius: float, source: str) -> float:
         """Inject a live room temperature as T15. Returns the value the unit uses."""
@@ -682,13 +686,11 @@ class NilanDevice:
 
         def num(key):
             v = d.get(key)
-            return float(v) if isinstance(v, (int, float)) else None
+            return float(v) if is_temperature(v) else None
 
         return {
-            "t_room": num(T_ROOM_KEY),
+            **{field: num(key) for field, key in TEMPERATURE_SENSORS.items()},
             "room_source": self.room_source(),
-            "t_supply": num(T_SUPPLY_KEY),
-            "t_exhaust": num(T_EXHAUST_KEY),
             "fan_level": d.get("flow"),
             "mode": mode,
             "setpoint": d.get("thermostat"),
@@ -1051,11 +1053,7 @@ def get_meta(_: None = Depends(auth)):
             "read_summary_count": ACTIVITY_READ_SUMMARY_COUNT,
         },
         "esp_bridge": {"ip": ESP_IP or None, "port": ESP_PORT},
-        "sensor_mapping": {
-            "t_room": T_ROOM_KEY,
-            "t_supply": T_SUPPLY_KEY,
-            "t_exhaust": T_EXHAUST_KEY,
-        },
+        "sensor_mapping": dict(TEMPERATURE_SENSORS),
         # Control envelope (Phase 2). Surfaced now so the UI can validate input
         # the moment writes are unlocked.
         "controls": {
@@ -1068,7 +1066,9 @@ def get_meta(_: None = Depends(auth)):
         "labels": {
             "t_room": "Raumtemperatur",
             "t_supply": "Zulufttemperatur",
-            "t_exhaust": "Außen/Frischluft",
+            "t_outdoor": "Außenluft",
+            "t_condenser": "Kondensator",
+            "t_evaporator": "Verdampfer",
             "fan_level": "Lüfterstufe",
             "mode": "Betriebsmodus",
             "setpoint": "Solltemperatur",
@@ -1085,7 +1085,7 @@ def get_meta(_: None = Depends(auth)):
             "filter": "Filter", "led": "LED",
         },
         "units": {
-            "t_room": "°C", "t_supply": "°C", "t_exhaust": "°C",
+            **dict.fromkeys(TEMPERATURE_SENSORS, "°C"),
             "setpoint": "°C", "thermostat": "°C",
             "T15": "°C", "T1": "°C", "T2": "°C", "T5": "°C", "T6": "°C", "T7": "°C",
             "humidity": "%", "RH": "%",
@@ -1106,8 +1106,10 @@ def get_meta(_: None = Depends(auth)):
             "t_room": "Raumtemperatur, die das Gerät zur Regelung nutzt (= T15). Modus live: zuletzt "
                       "per POST /api/room bzw. MQTT room/set gemeldeter Messwert (gilt nur bis zum TTL); "
                       "Modus fallback: fester Ersatzwert des Daemons. Siehe room_source im Status.",
-            "t_supply": "Zulufttemperatur (T2) — Luft, die in die Wohnung geblasen wird.",
-            "t_exhaust": "Frischluft/Außen (T1) — angesaugte Außenluft.",
+            "t_supply": "Zulufttemperatur — Luft, die in die Wohnung geblasen wird.",
+            "t_outdoor": "Temperatur der angesaugten Außenluft.",
+            "t_condenser": "Kondensatortemperatur der Wärmepumpe.",
+            "t_evaporator": "Verdampfertemperatur der Wärmepumpe.",
             "setpoint": "Solltemperatur (Thermostat), 5–30 °C — gewünschte Raumtemperatur.",
             "fan_level": "Lüfterstufe 0–4 (0 = aus, 4 = höchste).",
             "mode": "Betriebsmodus: auto (automatisch heizen/kühlen), heat, cool, off.",

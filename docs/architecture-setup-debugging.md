@@ -237,7 +237,7 @@ publishes the API on a LAN interface.
 |---|---|---|
 | `GET` | `/` | Web dashboard. |
 | `GET` | `/healthz` | Process liveness; HTTP can remain available during a bridge outage. |
-| `GET` | `/readyz` | Physical readiness; requires a complete, recent poll in real-device mode (HTTP 503 otherwise). Mockup mode reports explicitly that it is not physical. |
+| `GET` | `/readyz` | Physical readiness; requires a recent poll with room temperature and status in real-device mode (HTTP 503 otherwise). Mockup mode reports explicitly that it is not physical. |
 | `GET` | `/api/meta` | Self-describing labels, units, config envelope, controls, bridge target. |
 | `GET` | `/api/status` | Current projected state plus raw decoded snapshot. |
 | `GET` | `/api/activity?include_reads=false&limit=100` | Bounded in-memory activity log; read polls are summarized and hidden unless requested. |
@@ -247,7 +247,13 @@ publishes the API on a LAN interface.
 
 `/api/status` includes at least:
 
-- `t_room`, `t_supply`, `t_exhaust`
+- `t_room` (T15, regulation temperature), `t_supply` (T2, supply air),
+  `t_outdoor` (T1, outside air), `t_condenser` (T5), and `t_evaporator` (T6),
+  all in °C. These defaults match the VD-FW unit's SHOW DATA menu. See
+  `env/nilan.env.example` for the overrides and `/api/meta.sensor_mapping`
+  for the active mapping. The optional channels return `null` if absent.
+  The legacy `t_exhaust` field has been retired because this unit has no
+  exhaust-air temperature sensor.
 - `fan_level`, `mode`, `setpoint`, `status`, `display`
 - `sensors`: decoded `T*` sensor values
 - `raw`: full frodef snapshot

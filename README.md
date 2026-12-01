@@ -82,8 +82,11 @@ docker compose exec -T nilan-api curl -s http://127.0.0.1:8642/api/status | jq
 ```
 
 Then run the §9 control verification (fan 1→2→3, mode, setpoint set+readback) and
-confirm the provisional `NILAN_T_SUPPLY_KEY`/`NILAN_T_EXHAUST_KEY` mapping against
-the unit's register dump.
+verify the temperatures against the panel's SHOW DATA menu. When upgrading an
+existing VD-FW installation, change `NILAN_T_SUPPLY_KEY` from `T1` to `T2` and
+remove `NILAN_T_EXHAUST_KEY` from `env/nilan.env`. The CTS600 menu on this
+installation exposes the T1 outdoor-air sensor and the T5 condenser sensor.
+See [temperature fields and defaults](docs/architecture-setup-debugging.md#api-surface).
 
 ## Dashboard and legacy Caddy rollback
 
@@ -113,7 +116,7 @@ Do not remove the `legacy-ui` profile or the `127.0.0.1` bind when testing rollb
 
 | Method | Endpoint / topic | Body / payload |
 |---|---|---|
-| GET | `/api/status` | `{t_room,t_supply,t_exhaust,fan_level,mode,setpoint,...}` |
+| GET | `/api/status` | `{t_room,t_supply,t_outdoor,t_condenser,t_evaporator,fan_level,mode,setpoint,...}` |
 | GET | `/api/activity?include_reads=false&limit=100` | Bounded activity log; set `include_reads=true` to include summarized polling |
 | POST | `/api/fan` | `{"level":0-4}` (0=off) |
 | POST | `/api/mode` | `{"mode":"auto\|heat\|cool\|off"}` |

@@ -554,7 +554,7 @@ class CTS600:
                 [ (Key.DOWN, ""),
                   f (regexp=r"STATUS/(?P<value>.*)", var='status'),
                   # Match any temperature sensor like T5 (label part is language-agnostic):
-                  f (regexp=r"(?P<description>.*)/(?P<var>T\d+)\s+(?P<value>\d+)°C$", parse=int, kind='temperature'),
+                  f (regexp=r"(?P<description>.*)/(?P<var>T\d+)\s+(?P<value>-?\d+)°C$", parse=int, kind='temperature'),
                   # Match any flow value (EN "…/FLOW n", DE "…/STUFE n"):
                   f (regexp=r"(?P<var>.*/(?:FLOW|STUFE))\s+(?P<value>\d+)", parse=int, kind='flow'),
                  ],

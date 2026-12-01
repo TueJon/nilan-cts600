@@ -22,9 +22,29 @@ def test_real_readiness_requires_fresh_complete_snapshot(monkeypatch):
     device._last_update_monotonic = time.monotonic()
     assert device.readiness()["ready"] is True
 
-    device._snapshot.pop("T5")
-    assert device.readiness()["ready"] is False
-    assert device.readiness()["missing_fields"] == ["T5"]
+    device._snapshot = {"T15": 22, "status": "AUTO"}
+    assert device.readiness()["ready"] is True
+    assert device.readiness()["missing_fields"] == []
+    status = device.status()
+    assert all(status[field] is None for field in ("t_supply", "t_outdoor", "t_condenser", "t_evaporator"))
+
+
+def test_temperature_projection_matches_physical_sensor_ids():
+    device = nilan_api.NilanDevice()
+    device._snapshot = {"T15": 22, "T2": 18, "T1": -3, "T5": 35, "T6": 7, "status": "AUTO"}
+    mapping = {"t_room": "T15", "t_supply": "T2", "t_outdoor": "T1",
+               "t_condenser": "T5", "t_evaporator": "T6"}
+
+    meta = nilan_api.get_meta()
+    assert meta["sensor_mapping"] == mapping
+    status = device.status()
+    assert {field: status[field] for field in mapping} == {
+        "t_room": 22, "t_supply": 18, "t_outdoor": -3, "t_condenser": 35, "t_evaporator": 7
+    }
+    assert "t_exhaust" not in status
+    for field in mapping:
+        assert meta["units"][field] == "°C"
+        assert meta["labels"][field]
 
 
 @pytest.mark.parametrize("value", [None, float("nan"), float("inf"), "22", True])
