@@ -818,7 +818,7 @@ function render(st){
   setOffline(offline, "Keine Live-Daten von der Lüftung.", st.last_error ? "Fehler: " + st.last_error : "Bridge offline oder Anlage nicht erreichbar.");
   renderRoom(st);
 
-  const primaryKeys = ["t_supply","t_exhaust","fan_level","mode","setpoint","status"];
+  const primaryKeys = ["t_supply","t_outdoor","t_condenser","t_evaporator","fan_level","mode","setpoint","status"];
   if (st.display) primaryKeys.push("display");
   $("primary-grid").innerHTML = primaryKeys.map(k => tile(k, k === "mode" ? modeLabel(st[k]) : st[k])).join("");
 

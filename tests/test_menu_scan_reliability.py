@@ -78,6 +78,31 @@ def test_key_press_at_menu_end_gives_up_after_settle_polls():
     assert panel.display() == "/".join(LaggingPanel.MENU[-1])
 
 
+def test_menu_scan_reads_negative_outdoor_temperature(monkeypatch):
+    panel = CTS600(port="/dev/null")
+    displays = iter([
+        "AUS/>2< 22°C", "AUS/>2< 22°C", "ANZEIGE/DATEN", "STATUS/AUS", "RAUM/T15 21°C",
+        "ZULUFT/T2 18°C", "FRISCHL./T1 -3°C", "KONDENS./T5 14°C",
+        "VERDAMP./T6 7°C", "ZULUFT/STUFE 0", "ABLUFT/STUFE 0", "ANZEIGE/DATEN",
+    ])
+    current = ""
+
+    def key(_):
+        nonlocal current
+        current = next(displays)
+        return current
+
+    monkeypatch.setattr(panel, "key", key)
+    monkeypatch.setattr(panel, "display", lambda: current)
+    monkeypatch.setattr(panel, "led", lambda: "off")
+
+    data = panel.scanData()
+
+    assert {key: data[key] for key in ("T2", "T1", "T5", "T6", "ABLUFT_STUFE")} == {
+        "T2": 18, "T1": -3, "T5": 14, "T6": 7, "ABLUFT_STUFE": 0
+    }
+
+
 class FlakyScanner:
     def __init__(self, results):
         self.results = list(results)
@@ -104,7 +129,7 @@ def _real_device(monkeypatch, cts):
 
 
 def test_incomplete_scan_is_repeated_before_poll_fails(monkeypatch):
-    cts = FlakyScanner([{"status": "WARTEN", "T15": 21}, GOOD])
+    cts = FlakyScanner([{"T15": 21}, GOOD])
     device = _real_device(monkeypatch, cts)
     data = device.refresh()
     assert cts.scans == 2
