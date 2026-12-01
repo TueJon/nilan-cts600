@@ -135,13 +135,14 @@ def test_language_switch_is_opt_in():
     assert nilan_api.SET_LANGUAGE == ""
 
 
-def _degraded_watchdog(monkeypatch, tmp_path, last_error):
+def _degraded_watchdog(monkeypatch, tmp_path, last_error, crc_fails=0):
     marker = tmp_path / "recover"
     monkeypatch.setattr(nilan_api, "TUNNEL_RECOVERY_FILE", str(marker))
     monkeypatch.setattr(nilan_api, "TUNNEL_RECOVERY_THRESHOLD_SECONDS", 0)
     dev = nilan_api.NilanDevice()
     dev._worker_last_progress_monotonic = time.monotonic()
-    monkeypatch.setattr(dev, "readiness", lambda: {"ready": False, "last_error": last_error})
+    monkeypatch.setattr(dev, "readiness", lambda: {"ready": False, "last_error": last_error,
+                                                  "scan_crc_fails": crc_fails})
     wd = nilan_api.LivenessWatchdog(dev)
     wd._started_ts = time.monotonic() - 10_000
     return wd, marker
@@ -165,3 +166,46 @@ def test_watchdog_still_reconnects_tunnel_for_io_errors(monkeypatch, tmp_path):
     monkeypatch.setattr(wd, "_degraded_since", time.monotonic() - 120)
     _one_tick(monkeypatch, wd)
     assert marker.exists()
+
+
+def test_watchdog_reconnects_when_incomplete_scans_had_crc_failures(monkeypatch, tmp_path):
+    wd, marker = _degraded_watchdog(monkeypatch, tmp_path, nilan_api.SCAN_ERROR_PREFIX + ": T5", crc_fails=2)
+    monkeypatch.setattr(wd, "_degraded_since", time.monotonic() - 120)
+    _one_tick(monkeypatch, wd)
+    assert marker.exists()
+
+
+def test_watchdog_reconnects_after_long_run_of_incomplete_scans(monkeypatch, tmp_path):
+    wd, marker = _degraded_watchdog(monkeypatch, tmp_path, nilan_api.SCAN_ERROR_PREFIX + ": T5")
+    monkeypatch.setattr(wd, "_degraded_since",
+                        time.monotonic() - nilan_api.SCAN_ONLY_RECOVERY_SECONDS - 1)
+    _one_tick(monkeypatch, wd)
+    assert marker.exists()
+
+
+class CrcFailingScanner(FlakyScanner):
+    def updateData(self, show):
+        super().updateData(show)
+        self.crc_fails = getattr(self, "crc_fails", 0) + 3
+
+
+def test_scan_records_crc_failures_for_the_watchdog(monkeypatch):
+    monkeypatch.setattr(nilan_api, "SCAN_ATTEMPTS", 1)
+    device = _real_device(monkeypatch, CrcFailingScanner([{"status": "WARTEN"}]))
+    with pytest.raises(RuntimeError):
+        device.refresh()
+    assert device.readiness()["scan_crc_fails"] == 3
+
+
+def test_failed_read_back_after_write_marks_state_unverified(monkeypatch):
+    monkeypatch.setattr(nilan_api, "SCAN_ATTEMPTS", 1)
+    device = _real_device(monkeypatch, FlakyScanner([GOOD, {"status": "WARTEN"}, GOOD]))
+    device.refresh()
+    assert device.readiness()["ready"] is True
+    monkeypatch.setattr(device, "_retry", lambda method, *a: None)
+    device.set_temp(22)
+    assert device.readiness()["ready"] is False
+    assert device.status()["state_verified"] is False
+    device.refresh()
+    assert device.readiness()["ready"] is True
+    assert device.status()["state_verified"] is True

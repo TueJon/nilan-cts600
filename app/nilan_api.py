@@ -105,6 +105,9 @@ SET_LANGUAGE = os.environ.get("NILAN_SET_LANGUAGE", "").strip()
 # before the poll counts as failed.
 SCAN_ATTEMPTS = max(1, int(os.environ.get("NILAN_SCAN_ATTEMPTS", "2")))
 SCAN_ERROR_PREFIX = "physical poll missing required fields"
+# Incomplete scans whose frames all passed CRC do not trigger a tunnel
+# reconnect, but only for this long; a longer stretch reconnects anyway.
+SCAN_ONLY_RECOVERY_SECONDS = float(os.environ.get("NILAN_SCAN_ONLY_RECOVERY_SECONDS", "300"))
 
 APP_VERSION = "1.2"  # 1.2 adds activity log
 DASHBOARD_HTML = (Path(__file__).resolve().parent / "dashboard.html")
@@ -295,6 +298,8 @@ class NilanDevice:
         # fallback is in use, else (celsius, source, received_monotonic).
         self._clock = time.monotonic
         self._room_live: Optional[tuple[float, str, float]] = None
+        self._last_scan_crc_fails = 0
+        self._state_verified = True
 
     def set_state_callback(self, cb) -> None:
         self._on_state_change = cb
@@ -432,6 +437,7 @@ class NilanDevice:
             # scanData seeds its result with self.data.copy(); clear the previous
             # snapshot first so omitted/unreadable menu values cannot masquerade
             # as fresh sensor data indefinitely.
+            crc_before = getattr(self._cts, "crc_fails", 0) or 0
             for attempt in range(1, SCAN_ATTEMPTS + 1):
                 if not MOCKUP:
                     self._cts.data = {}
@@ -445,6 +451,7 @@ class NilanDevice:
                 if MOCKUP and not getattr(self._cts, "data", None):
                     time.sleep(2.2)
                 data = dict(getattr(self._cts, "data", {}) or {})
+                self._last_scan_crc_fails = (getattr(self._cts, "crc_fails", 0) or 0) - crc_before
                 missing = self._missing_required_fields(data)
                 if MOCKUP or not missing:
                     if attempt > 1:
@@ -459,6 +466,7 @@ class NilanDevice:
             self._last_update_monotonic = time.monotonic()
             self._connected = True
             self._connect_failures = 0
+            self._state_verified = True
         if self._on_state_change:
             try:
                 self._on_state_change(self.status())
@@ -481,7 +489,11 @@ class NilanDevice:
         try:
             self.refresh()
         except Exception as e:  # noqa: BLE001
+            # The command was acknowledged, but the state we hold predates it:
+            # mark it unverified and not ready until the next complete poll.
             self._last_error = str(e)
+            self._connected = False
+            self._state_verified = False
             log.warning("refresh after write failed (write itself succeeded): %s", e)
 
     def readiness(self) -> dict[str, Any]:
@@ -501,6 +513,8 @@ class NilanDevice:
             "max_age_seconds": HEALTH_STALE_SECONDS,
             "missing_fields": missing,
             "last_error": self._last_error,
+            # CRC failures in the latest scan: the link itself is suspect.
+            "scan_crc_fails": self._last_scan_crc_fails,
         }
 
     @staticmethod
@@ -694,6 +708,9 @@ class NilanDevice:
             "last_update_ts": self._last_update_ts,
             "sample_age_seconds": freshness["age_seconds"],
             "telemetry_ready": freshness["ready"],
+            # False after a write whose read-back failed: the values shown
+            # predate the command until the next complete poll.
+            "state_verified": self._state_verified,
             "last_error": self._last_error,
         }
 
@@ -869,7 +886,11 @@ class LivenessWatchdog:
                 self._last_tunnel_recovery_request is None
                 or now - self._last_tunnel_recovery_request >= TUNNEL_RECOVERY_COOLDOWN_SECONDS
             )
-            scan_only = str(state.get("last_error") or "").startswith(SCAN_ERROR_PREFIX)
+            scan_only = (
+                str(state.get("last_error") or "").startswith(SCAN_ERROR_PREFIX)
+                and not state.get("scan_crc_fails")
+                and degraded_for < SCAN_ONLY_RECOVERY_SECONDS
+            )
             if degraded_for >= TUNNEL_RECOVERY_THRESHOLD_SECONDS and cooldown_elapsed and scan_only:
                 # The unit answers; only the menu content was incomplete. A new
                 # tunnel cannot fix that and every reconnect re-runs the
